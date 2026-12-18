@@ -44,8 +44,30 @@ _READ_METHODS = frozenset({
     "task.stages.get",
     "task.commentitem.getlist",
     "im.dialog.messages.get",
+    # Resolve write destinations and personal attachment storage with the reader.
+    "im.v2.Chat.Message.getContext",
+    "disk.storage.getlist",
     "im.v2.Recent.tail",
     "im.v2.Recent.load",
+    'task.checklistitem.getlist',
+    'im.dialog.messages.search',
+    'im.chat.get',
+    'im.counters.get',
+    'im.recent.list',
+    'disk.file.get',
+    'lists.get',
+    'lists.element.get',
+    'lists.field.get',
+    'crm.item.fields',
+    'crm.item.list',
+    'crm.type.list',
+    'crm.category.list',
+    'crm.status.list',
+    'userfieldconfig.list',
+    'landing.site.getList',
+    'landing.landing.getList',
+    'landing.block.getList',
+    'landing.site.getFolders',
 })
 
 
@@ -362,6 +384,15 @@ class Client:
                 method, payload["error"], payload.get("error_description", "")
             )
         return payload.get("result")
+
+    def call_page(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        """One REST page, preserving result/next/total through the read-only transport."""
+        payload = self._open_post(
+            self._webhook + method + ".json", _flatten(params or {}), method,
+        )
+        if "error" in payload:
+            raise B24Error(method, payload["error"], payload.get("error_description", ""))
+        return {key: payload[key] for key in ("result", "next", "total") if key in payload}
 
     def call_batch(
         self, cmds: dict[str, tuple[str, dict[str, Any] | None]]

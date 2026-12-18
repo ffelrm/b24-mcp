@@ -1,28 +1,24 @@
-"""Безопасная загрузка конфигурации из .env.
-
-Принципы:
-- .env читается с проверкой прав файла (должны быть 600);
-- хук НИКОГДА не печатается в stdout/stderr — даже в --debug;
-- если .env отсутствует — CLI пишет понятную ошибку и инструкцию.
-"""
+"""Load credentials from environment or a private file without exposing secrets."""
 from __future__ import annotations
 
 import os
+import re
+import shlex
 import stat
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 
 @dataclass(frozen=True)
 class Config:
-    webhook: str  # https://<портал>/rest/<id>/<token>/
+    webhook: str = field(repr=False)  # https://<портал>/rest/<id>/<token>/
     user_id: int | None  # владелец хука; нужен для команд «свои…»
     # Опциональные поля на случай, если твой портал отдаёт часть данных не через
     # вебхук, а через собственный кастомный rest.php-action со своим hash
     # (отдельная авторизация, не путать с REST-вебхуком выше). У большинства
     # порталов этого слоя нет — тогда поля пустые и не используются.
-    work_reports_hash: str | None = None
+    work_reports_hash: str | None = field(default=None, repr=False)
     work_reports_portal: str | None = None  # https://<портал> (без хвостового /)
     # --- Транспорт для call.followup.* (REST v3) ---
     # Вебхук УМЕЕТ методы фоллоу-апов: путь /rest/api/<uid>/<token>/<method>
@@ -31,23 +27,21 @@ class Config:
     # на случай, если вебхук-путь на твоём портале недоступен: (a) OAuth локального
     # приложения со scope `call`; (b) кастомный rest.php-action со своим hash.
     # Если заданы — берутся вместо вебхука.
-    oauth_access_token: str | None = None
-    oauth_refresh_token: str | None = None
+    oauth_access_token: str | None = field(default=None, repr=False)
+    oauth_refresh_token: str | None = field(default=None, repr=False)
     oauth_client_id: str | None = None
-    oauth_client_secret: str | None = None
+    oauth_client_secret: str | None = field(default=None, repr=False)
     oauth_token_url: str | None = None  # def: https://oauth.bitrix.info/oauth/token/
-    followups_hash: str | None = None    # для транспорта (b)
+    followups_hash: str | None = field(default=None, repr=False)    # для транспорта (b)
     followups_portal: str | None = None  # переопределяет portal для фоллоу-апов
     followups_action: str = ""  # имя кастомного action на твоём портале (только транспорт b)
     env_path: str | None = None  # путь к .env — для write-back при refresh токена
 
+    webhook_source: str = "unknown"
+
     @property
     def safe_repr(self) -> str:
         """Безопасное представление для логов: без токена."""
-        # https://<портал>/rest/<id>/<redacted>/
-        parts = self.webhook.rstrip("/").split("/")
-        if len(parts) >= 5:
-            return f"{'/'.join(parts[:5])}/<redacted>/"
         return "<webhook>"
 
     @property
@@ -80,72 +74,124 @@ def _candidate_env_paths() -> list[Path]:
     # рядом с репо
     paths.append(_project_root() / ".env")
     # XDG-конфиг
-    paths.append(Path.home() / ".config" / "b24-mcp" / ".env")
+    paths.append(_config_dir() / ".env")
     return paths
+
+
+def _config_dir() -> Path:
+    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config").expanduser() / "b24-mcp"
+
+
+def redact(text: str, cfg: Config | None = None) -> str:
+    """Remove complete REST webhook URLs and known credential fragments."""
+    from urllib.parse import quote, urlsplit
+    from .authorization import redact_authorization
+
+    if cfg is not None:
+        secrets = [cfg.webhook, cfg.webhook.rstrip("/"), cfg.oauth_access_token,
+                   cfg.oauth_refresh_token, cfg.oauth_client_secret,
+                   cfg.work_reports_hash, cfg.followups_hash]
+        try:
+            secrets.append(urlsplit(cfg.webhook).path.rstrip("/").split("/")[-1])
+        except ValueError:
+            pass
+        for secret in sorted((s for s in secrets if s), key=len, reverse=True):
+            for form in (secret, quote(secret, safe="")):
+                text = text.replace(form, "<redacted>"[:len(form)])
+    return redact_authorization(text)
+
+
+def _fail(message: str) -> None:
+    sys.stderr.write("[b24-mcp] " + redact(message) + "\n")
+    raise SystemExit(2)
+
+
+def _check_permissions(path: Path, mode: int | None = None) -> None:
+    if mode is None:
+        mode = path.stat().st_mode
+    if stat.S_IMODE(mode) & ~0o600:
+        _fail(f"Refusing credential file {path}: permissions exceed 600. "
+              f"Run: chmod 600 {shlex.quote(str(path))}")
+    if not stat.S_ISREG(mode):
+        _fail(f"Credential path must be a regular file: {path}")
+
+
+def _read_secret(path: Path) -> str:
+    try:
+        # Check the opened descriptor too: replacement of the pathname cannot
+        # bypass the permission check between stat and read.
+        _check_permissions(path)
+        with path.open(encoding="utf-8") as stream:
+            _check_permissions(path, os.fstat(stream.fileno()).st_mode)
+            return stream.read()
+    except (OSError, UnicodeError, ValueError):
+        # Exception strings can include credential contents; never echo them.
+        _fail(f"Cannot read credential file {path}; check its path, ownership and chmod 600.")
 
 
 def _parse_env_file(path: Path) -> dict[str, str]:
     data: dict[str, str] = {}
-    for raw in path.read_text(encoding="utf-8").splitlines():
+    for raw in _read_secret(path).splitlines():
         line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        if "=" not in line:
-            continue
-        k, _, v = line.partition("=")
-        k = k.strip()
-        v = v.strip().strip('"').strip("'")
-        if k:
-            data[k] = v
+        if line and not line.startswith("#") and "=" in line:
+            key, _, value = line.partition("=")
+            if key.strip():
+                data[key.strip()] = value.strip().strip('"').strip("'")
     return data
 
 
-def _check_permissions(path: Path) -> None:
-    """Проверка, что .env не читается group/other.
+def _validate_webhook(webhook: str) -> str:
+    from urllib.parse import urlsplit
 
-    На macOS это страховка от случайного `chmod 644`.
-    """
-    mode = stat.S_IMODE(path.stat().st_mode)
-    if mode & (stat.S_IRGRP | stat.S_IWGRP | stat.S_IROTH | stat.S_IWOTH):
-        sys.stderr.write(
-            f"[b24-mcp] ОТКАЗ: {path} читается group/other (mode={oct(mode)}).\n"
-            f"  Поставь права 600: chmod 600 {path}\n"
-        )
-        sys.exit(2)
+    try:
+        parsed = urlsplit(webhook)
+        valid = (parsed.scheme == "https" and parsed.hostname
+                 and not parsed.username and not parsed.password
+                 and not parsed.query and not parsed.fragment
+                 and not any(c.isspace() or ord(c) < 32 for c in webhook)
+                 and re.fullmatch(r"/rest/(?:api/)?\d+/[^/]+/?", parsed.path))
+        parsed.port  # validate malformed port without reporting its value
+    except ValueError:
+        valid = False
+    if not valid:
+        _fail("Invalid B24_WEBHOOK: expected https://<portal>/rest/<id>/<token>/ (value hidden).")
+    return webhook.rstrip("/") + "/"
 
 
 def load() -> Config:
+    data: dict[str, str] = {}
     chosen: Path | None = None
-    for p in _candidate_env_paths():
-        if p.exists():
-            chosen = p
-            break
-
-    if chosen is None:
-        env_webhook = os.environ.get("B24_WEBHOOK")
-        env_uid = os.environ.get("B24_USER_ID")
-        if env_webhook:
-            return Config(
-                webhook=env_webhook.rstrip("/") + "/",
-                user_id=int(env_uid) if env_uid else None,
-            )
-        sys.stderr.write(
-            "[b24-mcp] .env не найден. Создай файл и положи туда хук.\n"
-            "  cp .env.example .env && chmod 600 .env\n"
-            "  Поиск шёл по: B24_MCP_ENV, <пакет>/.env, ~/.config/b24-mcp/.env\n"
-        )
-        sys.exit(2)
-
-    _check_permissions(chosen)
-    data = _parse_env_file(chosen)
-    webhook = data.get("B24_WEBHOOK", "").strip()
-    if not webhook.startswith("https://") or "/rest/" not in webhook:
-        sys.stderr.write(
-            f"[b24-mcp] В {chosen} нет валидного B24_WEBHOOK "
-            "(ожидается URL вида https://<portal>/rest/<id>/<token>/).\n"
-        )
-        sys.exit(2)
-    uid_raw = data.get("B24_USER_ID", "").strip()
+    webhook = os.environ.get("B24_WEBHOOK", "").strip()
+    source = "env"
+    if not webhook:
+        if explicit := os.environ.get("B24_WEBHOOK_FILE"):
+            path = Path(explicit).expanduser().absolute()
+            if not path.exists():
+                _fail("B24_WEBHOOK_FILE does not exist; set it to a private webhook file.")
+            webhook = _read_secret(path).strip()
+            source = f"file: {path}"
+        else:
+            path = _config_dir() / "webhook"
+            if path.exists():
+                webhook = _read_secret(path).strip()
+                source = f"file: {path}"
+            else:
+                for candidate in _candidate_env_paths():
+                    if candidate.exists():
+                        chosen = candidate
+                        break
+                if chosen is None:
+                    _fail("No webhook configured. Set B24_WEBHOOK, B24_WEBHOOK_FILE, "
+                          "or create ~/.config/b24-mcp/webhook (XDG_CONFIG_HOME supported) "
+                          "with chmod 600. Legacy B24_MCP_ENV/.env is also supported.")
+                data = _parse_env_file(chosen)
+                webhook = data.get("B24_WEBHOOK", "").strip()
+                source = f"file: {chosen} (.env)"
+    webhook = _validate_webhook(webhook)
+    # A plain webhook file has no fields beyond its URL. Keep the owner ID
+    # from the process environment; legacy .env retains its own field priority.
+    uid_raw = (os.environ.get("B24_USER_ID", "") if chosen is None
+               else data.get("B24_USER_ID", "")).strip()
     wr_hash = data.get("WORK_REPORTS_HASH", "").strip() or None
     wr_portal = data.get("WORK_REPORTS_PORTAL", "").strip().rstrip("/") or None
 
@@ -165,5 +211,6 @@ def load() -> Config:
         followups_hash=g("FOLLOWUPS_HASH"),
         followups_portal=(g("FOLLOWUPS_PORTAL") or "").rstrip("/") or None,
         followups_action=g("FOLLOWUPS_ACTION") or "",
-        env_path=str(chosen),
+        env_path=str(chosen) if chosen else None,
+        webhook_source=source,
     )

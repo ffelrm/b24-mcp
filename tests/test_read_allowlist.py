@@ -20,9 +20,10 @@ PKG = Path(__file__).resolve().parent.parent / "src" / "b24_mcp"
 # Фоллоу-апы (call.* / syncconnector.*) идут своим транспортом v3 мимо Client,
 # поэтому в скан их скоупы не входят.
 _SCOPES = ("im", "imbot", "imopenlines", "tasks", "task", "user", "disk", "calendar",
-           "department", "crm", "sonet_group", "lists", "entity", "timeman", "bizproc")
+           "department", "crm", "sonet_group", "lists", "entity", "timeman", "bizproc",
+           "landing", "userfieldconfig")
 _METHOD = re.compile(rf"(?:{'|'.join(_SCOPES)})(?:\.[A-Za-z0-9_]+)+")
-_READ_VERBS = ("get", "list", "tail", "load", "current")
+_READ_VERBS = ("get", "list", "tail", "load", "current", "search", "fields")
 
 
 def _methods_in_code() -> set[str]:
@@ -43,7 +44,8 @@ def test_allowlist_matches_code():
     """Каждый метод из кода — в белом списке, и в списке нет ничего сверх кода."""
     found = _methods_in_code()
     assert {"user.get", "tasks.task.list", "im.dialog.messages.get"} <= found  # скан видит вызовы
-    assert found == set(client_mod._READ_METHODS), sorted(found ^ set(client_mod._READ_METHODS))
+    from b24_mcp.writes import WRITE_METHODS
+    assert found - WRITE_METHODS == set(client_mod._READ_METHODS), sorted((found - WRITE_METHODS) ^ set(client_mod._READ_METHODS))
 
 
 def test_allowlist_has_only_read_verbs():

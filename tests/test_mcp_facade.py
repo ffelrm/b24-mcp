@@ -44,6 +44,11 @@ EXPECTED_TOOLS = {
     # звонки
     "followups_list",
     "followup_get",
+    # bounded read tools
+    "im_overview", "im_unread", "im_search", "chat_file", "post_comments",
+    "kb_bases", "kb_search", "kb_article", "kb_tree",
+    "crm_types", "crm_fields", "crm_items", "lists_catalog", "list_fields",
+    "list_items", "task_checklists",
 }
 
 
@@ -73,7 +78,8 @@ async def test_tool_list_is_locked():
     from b24_mcp import server as mcp_server
 
     tools = await mcp_server.mcp.list_tools()
-    assert {t.name for t in tools} == EXPECTED_TOOLS
+    from b24_mcp.writes import WRITE_TOOLS
+    assert {t.name for t in tools} == EXPECTED_TOOLS | WRITE_TOOLS
 
 
 @pytest.mark.asyncio
